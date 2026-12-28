@@ -8,7 +8,9 @@
 //! (`<config>/session-state/<id>/workspace.yaml` plus `events.jsonl`), and Jcode
 //! (`<home>/.jcode/sessions/session_*.json`, primarily indexed in
 //! `<home>/.jcode/session-metadata-v1.sqlite3`; sessions missing from the index fall
-//! back to streaming their snapshot).
+//! back to streaming their snapshot), and CodeBuddy
+//! (`<home>/.codebuddy/projects/*/<id>.jsonl`, titled by the transcript's `ai-title` line;
+//! live sessions are named in `<home>/.codebuddy/sessions/<pid>.json` heartbeats).
 //!
 //! A scanner takes the roots to list: every root the user asked for is scanned, and `None`
 //! means every session on the machine, whatever folder it ran in.
@@ -770,6 +772,174 @@ fn jcode_session_in_use(jcode_home: &Path, session_id: &str) -> bool {
     raw.trim().parse::<u32>().is_ok_and(ide_core::process::process_alive)
 }
 
+/// The prose of a CodeBuddy user message (`input_text` blocks), the title fallback when the
+/// transcript carries no `ai-title` line.
+fn codebuddy_user_text(e: &serde_json::Value) -> Option<String> {
+    if e.get("role").and_then(serde_json::Value::as_str) != Some("user") {
+        return None;
+    }
+    let blocks = e.get("content")?.as_array()?;
+    let text: Vec<&str> = blocks
+        .iter()
+        .filter(|b| b.get("type").and_then(serde_json::Value::as_str) == Some("input_text"))
+        .filter_map(|b| b.get("text").and_then(serde_json::Value::as_str))
+        .collect();
+    (!text.is_empty()).then(|| text.join("\n"))
+}
+
+/// The millisecond `timestamp` of a CodeBuddy transcript line (a number; an ISO string is
+/// accepted for older files).
+fn codebuddy_timestamp(e: &serde_json::Value) -> Option<f64> {
+    e.get("timestamp").and_then(serde_json::Value::as_f64).or_else(|| entry_timestamp(e))
+}
+
+/// The AI-assigned name on an `ai-title` line, when non-empty.
+fn codebuddy_ai_title(e: &serde_json::Value) -> Option<&str> {
+    e.get("aiTitle").and_then(serde_json::Value::as_str).map(str::trim).filter(|t| !t.is_empty())
+}
+
+struct CodebuddyListing {
+    entries: Vec<serde_json::Value>,
+    tail_title: Option<String>,
+    updated_ms: f64,
+}
+
+/// Inspect the beginning for cwd, creation time and the first prompt, and the end for a recent
+/// AI title (CodeBuddy renames sessions as the conversation grows).
+fn codebuddy_metadata(path: &Path) -> std::io::Result<CodebuddyListing> {
+    let mut file = std::fs::File::open(path)?;
+    let metadata = file.metadata()?;
+    let size = metadata.len();
+    let head_bytes = size.min(CLAUDE_METADATA_BYTES);
+    let mut bytes = Vec::with_capacity(head_bytes as usize);
+    (&mut file).take(head_bytes).read_to_end(&mut bytes)?;
+    let mut entries = transcript_entries(&bytes);
+    if size > head_bytes && !entries.iter().any(|entry| entry_cwd(entry).is_some()) {
+        // A first prompt with a large paste may exceed the regular metadata read. Look for its
+        // cwd before dropping the session as unrelated.
+        file.rewind()?;
+        if let Some(entry) = std::io::BufReader::new(&mut file)
+            .take(4 * 1024 * 1024)
+            .split(b'\n')
+            .map_while(Result::ok)
+            .filter_map(|line| serde_json::from_slice(&line).ok())
+            .find(|entry| entry_cwd(entry).is_some())
+        {
+            entries.push(entry);
+        }
+    }
+    let tail_title = if size > CLAUDE_METADATA_BYTES {
+        file.seek(SeekFrom::Start(size - CLAUDE_METADATA_BYTES))?;
+        bytes.clear();
+        file.take(CLAUDE_METADATA_BYTES).read_to_end(&mut bytes)?;
+        // The tail may start in the middle of a JSON record.
+        bytes.iter().position(|&byte| byte == b'\n').and_then(|end| {
+            let entries = transcript_entries(&bytes[end + 1..]);
+            entries.iter().filter_map(|e| codebuddy_ai_title(e)).next_back().map(str::to_owned)
+        })
+    } else {
+        None
+    };
+    Ok(CodebuddyListing { entries, tail_title, updated_ms: modified_ms(metadata.modified().ok()) })
+}
+
+/// Sessions a live CodeBuddy process has open: heartbeat files at `<home>/sessions/<pid>.json`
+/// name their session id, and a pid that already exited is a leftover from a crash. Atomic-write
+/// leftovers (`<pid>.json.<uuid>.tmp`) and other files are skipped.
+fn codebuddy_in_use(codebuddy_home: &Path) -> HashMap<String, ()> {
+    let mut out = HashMap::new();
+    for entry in std::fs::read_dir(codebuddy_home.join("sessions")).into_iter().flatten().flatten() {
+        let Some(pid) =
+            entry.file_name().to_str().and_then(|n| n.strip_suffix(".json")).and_then(|n| n.parse::<u32>().ok())
+        else {
+            continue;
+        };
+        let Ok(v) =
+            serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(entry.path()).unwrap_or_default())
+        else {
+            continue;
+        };
+        let Some(session_id) = v.get("sessionId").and_then(serde_json::Value::as_str) else { continue };
+        if ide_core::process::process_alive(pid) {
+            out.insert(session_id.to_owned(), ());
+        }
+    }
+    out
+}
+
+/// CodeBuddy transcripts: `<home>/.codebuddy/projects/<escaped cwd>/<id>.jsonl`, laid out like
+/// Claude Code's but with its own line shapes (`type: "message"` with a `role`, millisecond
+/// timestamps). Titled by the transcript's `ai-title` line, else its first prompt. Imported only
+/// for now: a fork would keep the recorded session id (`session/fork` is unsupported), hijacking
+/// the original conversation.
+pub fn codebuddy_sessions(codebuddy_home: &Path, roots: Option<&[PathBuf]>) -> Vec<ExternalSession> {
+    let mut out = Vec::new();
+    let projects = codebuddy_home.join("projects");
+    // CodeBuddy escapes folder names its own way: it lowercases the drive letter and collapses
+    // the drive separator (`d:\work` names `d-work`, Claude's `escape` names `d--work`), so the
+    // prefix check compares separator-insensitively; the transcript's `cwd` still decides.
+    let escapers: Vec<String> = roots
+        .map(|roots| roots.iter().map(|root| history::escape(root).to_lowercase().replace('-', "")).collect())
+        .unwrap_or_default();
+    let dirs: Vec<PathBuf> = std::fs::read_dir(&projects)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|d| {
+            if roots.is_none() {
+                return true;
+            }
+            let name = d.file_name().to_string_lossy().to_lowercase().replace('-', "");
+            escapers.iter().any(|escaped| name.starts_with(escaped.as_str()))
+        })
+        .map(|d| d.path())
+        .collect();
+    let mut in_use: Option<HashMap<String, ()>> = None;
+    for dir in dirs {
+        let files: Vec<PathBuf> = std::fs::read_dir(&dir)
+            .into_iter()
+            .flatten()
+            .flatten()
+            .map(|d| d.path())
+            .filter(|p| p.extension().is_some_and(|e| e == "jsonl"))
+            .collect();
+        for path in files {
+            let id = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default().to_owned();
+            if id.is_empty() {
+                continue;
+            }
+            let Ok(CodebuddyListing { entries, tail_title, updated_ms }) = codebuddy_metadata(&path) else {
+                continue;
+            };
+            let title = tail_title
+                .or_else(|| entries.iter().filter_map(|e| codebuddy_ai_title(e)).next_back().map(str::to_owned))
+                .or_else(|| entries.iter().filter_map(codebuddy_user_text).next())
+                .map(|t| short(&t))
+                .unwrap_or_else(|| format!("CodeBuddy session {}", &id[..id.len().min(8)]));
+            let cwd = entries.iter().find_map(entry_cwd).map(str::to_owned);
+            let created_ms = entries.iter().filter_map(codebuddy_timestamp).next();
+            // Escaping is lossy (`a/b-c` and `a/b/c` share a folder): the transcript decides.
+            if !in_project(cwd.as_deref(), roots) {
+                continue;
+            }
+            let live = in_use.get_or_insert_with(|| codebuddy_in_use(codebuddy_home));
+            let session_in_use = live.contains_key(&id);
+            out.push(ExternalSession {
+                provider: "codebuddy".to_owned(),
+                session_id: id,
+                title,
+                cwd,
+                updated_ms,
+                created_ms,
+                in_use: session_in_use,
+                forkable: false,
+                worktree: None,
+            });
+        }
+    }
+    out
+}
+
 /// Unquotes a single-line YAML scalar value from Copilot's `workspace.yaml`.
 fn parse_yaml_inline_value(raw: &str) -> String {
     if raw.starts_with('"') {
@@ -1416,6 +1586,114 @@ mod tests {
         assert!(codex_sessions(&tmp.path().join("nope"), Some(&[PathBuf::from("/work")])).is_empty());
         assert!(copilot_sessions(&tmp.path().join("nope"), None, Some(&[PathBuf::from("/work")])).is_empty());
         assert!(jcode_sessions(&tmp.path().join("nope"), Some(&[PathBuf::from("/work")])).is_empty());
+        assert!(codebuddy_sessions(&tmp.path().join("nope"), Some(&[PathBuf::from("/work")])).is_empty());
+    }
+
+    fn codebuddy_user(text: &str) -> serde_json::Value {
+        json!({"id": "m1", "timestamp": 1797392892972i64, "type": "message", "role": "user",
+            "content": [{"type": "input_text", "text": text}], "sessionId": "cb1", "cwd": "/work/app"})
+    }
+
+    #[test]
+    fn lists_codebuddy_transcripts_with_titles_and_project_filter() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(
+            &tmp.path().join("projects/-work-app/abc123.jsonl"),
+            &[
+                codebuddy_user("fix the login bug"),
+                json!({"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "On it"}]}),
+                // `session-meta` carries its own id that is not the session id.
+                json!({"type": "session-meta", "id": "meta-1", "sessionId": "abc123", "timestamp": 1797392892971i64}),
+                json!({"id": "t1", "type": "ai-title", "aiTitle": "Login fix"}),
+            ],
+        );
+        // `/work/app-old` escapes like a folder below `/work/app`; its transcript says otherwise.
+        write(
+            &tmp.path().join("projects/-work-app-old/sibling.jsonl"),
+            &[json!({"timestamp": 2i64, "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "unrelated"}], "cwd": "/work/app-old"})],
+        );
+        // Empty transcripts (an aborted start) list nothing.
+        write(&tmp.path().join("projects/-work-app/empty.jsonl"), &[]);
+        let sessions = codebuddy_sessions(tmp.path(), Some(&[PathBuf::from("/work/app")]));
+        assert_eq!(sessions.len(), 1);
+        let s = &sessions[0];
+        assert_eq!((s.provider.as_str(), s.session_id.as_str()), ("codebuddy", "abc123"));
+        assert_eq!(s.title, "Login fix");
+        assert_eq!(s.cwd.as_deref(), Some("/work/app"));
+        assert!(s.updated_ms > 0.0);
+        assert_eq!(s.created_ms, Some(1797392892972.0));
+        assert!(!s.forkable);
+    }
+
+    #[test]
+    fn codebuddy_titles_come_from_the_last_ai_title_else_the_first_prompt() {
+        let tmp = tempfile::tempdir().unwrap();
+        // The last `ai-title` wins; a tail one (past the metadata read) beats head ones.
+        write(
+            &tmp.path().join("projects/-work-app/renamed.jsonl"),
+            &[
+                codebuddy_user("First prompt"),
+                json!({"type": "ai-title", "aiTitle": "Draft title"}),
+                json!({"type": "text", "text": "x".repeat(256 * 1024)}),
+                json!({"type": "ai-title", "aiTitle": "Renamed"}),
+            ],
+        );
+        // Without an AI title the first prompt names the session.
+        write(&tmp.path().join("projects/-work-app/prompt.jsonl"), &[codebuddy_user("hello there")]);
+        // Nothing readable: the id becomes the title.
+        write(
+            &tmp.path().join("projects/-work-app/blank.jsonl"),
+            &[json!({"timestamp": 3i64, "type": "session-meta", "id": "m", "sessionId": "blank", "cwd": "/work/app"})],
+        );
+        let sessions = codebuddy_sessions(tmp.path(), Some(&[PathBuf::from("/work/app")]));
+        let mut by_id: HashMap<_, _> = sessions.into_iter().map(|s| (s.session_id.clone(), s)).collect();
+        assert_eq!(by_id.remove("renamed").unwrap().title, "Renamed");
+        assert_eq!(by_id.remove("prompt").unwrap().title, "hello there");
+        assert_eq!(by_id.remove("blank").unwrap().title, "CodeBuddy session blank");
+    }
+
+    #[test]
+    fn codebuddy_matches_the_drive_letter_its_own_escaping() {
+        let tmp = tempfile::tempdir().unwrap();
+        // CodeBuddy names `d:\work\app` `d-work-app`: a lowercased drive with one separator,
+        // where Claude's `escape` produces `D--work-app`. The transcript decides membership.
+        write(
+            &tmp.path().join("projects/d-work-app/session.jsonl"),
+            &[json!({"timestamp": 1i64, "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "hi"}], "cwd": "d:\\work\\app"})],
+        );
+        write(
+            &tmp.path().join("projects/d-work-app-other/away.jsonl"),
+            &[json!({"timestamp": 2i64, "type": "message", "role": "user",
+                "content": [{"type": "input_text", "text": "unrelated"}], "cwd": "d:\\work\\app-other"})],
+        );
+        let sessions = codebuddy_sessions(tmp.path(), Some(&[PathBuf::from("D:\\work\\app")]));
+        assert_eq!(sessions.len(), 1, "the lowercased single-separator drive escape still matches");
+        assert_eq!(sessions[0].session_id, "session");
+    }
+
+    #[test]
+    fn codebuddy_marks_sessions_of_live_processes_in_use() {
+        let tmp = tempfile::tempdir().unwrap();
+        write(&tmp.path().join("projects/-work-app/live.jsonl"), &[codebuddy_user("live session")]);
+        write(&tmp.path().join("projects/-work-app/dead.jsonl"), &[codebuddy_user("dead session")]);
+        let heartbeats = tmp.path().join("sessions");
+        std::fs::create_dir_all(&heartbeats).unwrap();
+        let pid = std::process::id();
+        std::fs::write(heartbeats.join(format!("{pid}.json")), json!({"pid": pid, "sessionId": "live"}).to_string())
+            .unwrap();
+        std::fs::write(
+            heartbeats.join("2147483646.json"),
+            json!({"pid": 2147483646u32, "sessionId": "dead"}).to_string(),
+        )
+        .unwrap();
+        // An atomic-write leftover is neither a heartbeat nor a crash.
+        std::fs::write(heartbeats.join("21652.json.80d9f159-0216-4678-b3eb-ee2cda6c3cdc.tmp"), "{}").unwrap();
+        let sessions = codebuddy_sessions(tmp.path(), Some(&[PathBuf::from("/work/app")]));
+        let mut by_id: HashMap<_, _> = sessions.into_iter().map(|s| (s.session_id.clone(), s)).collect();
+        assert!(by_id.remove("live").unwrap().in_use);
+        assert!(!by_id.remove("dead").unwrap().in_use);
     }
 
     fn exec_sqlite(path: &Path, sql: &'static str) {
