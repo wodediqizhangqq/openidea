@@ -206,7 +206,7 @@ const REPLAY_GRACE: Duration = Duration::from_millis(300);
 /// Upper bound on waiting for `session/close` before stopping the agent process.
 const SESSION_CLOSE_TIMEOUT: Duration = if cfg!(test) { Duration::from_millis(500) } else { Duration::from_secs(2) };
 /// Agents whose recorded sessions can become tasks (import, fork).
-const RECORDED_SESSION_AGENTS: [&str; 4] = ["claude", "codex", "copilot", "jcode"];
+const RECORDED_SESSION_AGENTS: [&str; 5] = ["claude", "codex", "copilot", "jcode", "codebuddy"];
 /// Notifications are delivered on their own thread: the last `session/update`s of a turn
 /// can trail its `session/prompt` response by this much.
 const TURN_GRACE: Duration = Duration::from_millis(100);
@@ -2842,6 +2842,7 @@ impl AgentManager {
         }
         if let Some(home) = home.as_deref() {
             out.extend(external::jcode_sessions(&home.join(".jcode"), roots));
+            out.extend(external::codebuddy_sessions(&home.join(".codebuddy"), roots));
         }
         if let Some(folders) = folders.filter(|_| scope == SessionScope::Repository) {
             external::place_sessions(&mut out, &folders);
@@ -2962,6 +2963,9 @@ impl AgentManager {
                 .map(|dir| external::claude_session_files(&dir, cwd, session))
                 .unwrap_or_default(),
             "codex" => home.map(|h| external::codex_session_files(&h.join(".codex"), session)).unwrap_or_default(),
+            "codebuddy" => {
+                home.map(|h| external::claude_session_files(&h.join(".codebuddy"), cwd, session)).unwrap_or_default()
+            }
             "copilot" => native::copilot::config_dir(&env, home.as_deref())
                 .map(|dir| external::copilot_session_files(&dir, session))
                 .unwrap_or_default(),
